@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""hypr-zones: Plasma-style custom tiling zones for Hyprland.
+
+  hypr-zones daemon   background overlay. It shows the zones while
+                      $XDG_RUNTIME_DIR/hypr-zones.show exists (drag mode); the
+                      zone under the cursor lights up.
+  hypr-zones edit     full-screen zone editor (like Plasma's Meta+T).
+  hypr-zones show|hide  create/remove that flag file.
+
+The layout lives in ~/.config/hypr/zones/layout.json (a split tree). Saving also
+writes ~/.config/hypr/zones/zones.txt, the flat list that zones.lua reads to snap
+windows. Both sides use the same maths, so the preview is exactly where a
+window lands.
+"""
+import json, math, os, socket, subprocess, sys, copy
+
+CONF_DIR = os.path.expanduser("~/.config/hypr/zones")
+LAYOUT = os.path.join(CONF_DIR, "layout.json")
+FLAT = os.path.join(CONF_DIR, "zones.txt")
+THEME = os.path.expanduser("~/.config/kitty/themes/noctalia.conf")
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+FLAG = os.path.join(RUN, "hypr-zones.show")   # exists = overlay visible (zones.lua writes/removes it)
+LOCK = os.path.join(RUN, "hypr-zones.lock")
+
+DEFAULT = {"gap": 12, "root": {"dir": "h", "sizes": [0.5, 0.5], "children": [{}, {}]}}
+
+PRESETS = [
+    ("2 columns", {"dir": "h", "sizes": [0.5, 0.5], "children": [{}, {}]}),
+    ("3 columns", {"dir": "h", "sizes": [1/3, 1/3, 1/3], "children": [{}, {}, {}]}),
+    ("Grid 2x2", {"dir": "h", "sizes": [0.5, 0.5], "children": [
+        {"dir": "v", "sizes": [0.5, 0.5], "children": [{}, {}]},
+        {"dir": "v", "sizes": [0.5, 0.5], "children": [{}, {}]}]}),
+    ("Main + stack", {"dir": "h", "sizes": [0.62, 0.38], "children": [
+        {}, {"dir": "v", "sizes": [0.5, 0.5], "children": [{}, {}]}]}),
+    ("Wide centre", {"dir": "h", "sizes": [0.25, 0.5, 0.25], "children": [{}, {}, {}]}),
+]
+
+
+# ---------------------------------------------------------------- model
+def load_layout():
+    try:
+        with open(LAYOUT) as f:
+            d = json.load(f)
+        if "root" in d:
+            return d
+    except Exception:
+        pass
+    return copy.deepcopy(DEFAULT)
+
+
+def is_leaf(n):
+    return not n.get("children")
+
+
+def leaves(node, rect, out):
+    """Collect (node, fractional rect) for every leaf. rect = (x, y, w, h) in 0..1."""
+    if is_leaf(node):
+        out.append((node, rect))
+        return out
+    x, y, w, h = rect
+    off = 0.0
+    for child, s in zip(node["children"], node["sizes"]):
+        if node["dir"] == "h":
+            leaves(child, (x + off * w, y, s * w, h), out)
+        else:
+            leaves(child, (x, y + off * h, w, s * h), out)
+        off += s
+    return out
+
+
+def save_layout(d):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(LAYOUT, "w") as f:
+        json.dump(d, f, indent=1)
+    lines = [f"gap {int(d['gap'])}"]
+    for _, (x, y, w, h) in leaves(d["root"], (0.0, 0.0, 1.0, 1.0), []):
+        lines.append(f"zone {x:.6f} {y:.6f} {w:.6f} {h:.6f}")
+    with open(FLAT, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def find_parent(node, target, parent=None):
+    if node is target:
+        return parent
+    for c in node.get("children", []):
+        p = find_parent(c, target, node)
+        if p is not None:
+            return p
+    return None
+
+
+def split(root, leaf, direction):
+    parent = find_parent(root, leaf)
+    if parent is not None and parent["dir"] == direction:
+        i = next(k for k, c in enumerate(parent["children"]) if c is leaf)
+        s = parent["sizes"][i] / 2
+        parent["sizes"][i] = s
+        parent["children"].insert(i + 1, {})
+        parent["sizes"].insert(i + 1, s)
+    else:
+        leaf.clear()
+        leaf.update({"dir": direction, "sizes": [0.5, 0.5], "children": [{}, {}]})
+
+
+def remove(root, leaf):
+    parent = find_parent(root, leaf)
+    if parent is None:
+        return
+    i = next(k for k, c in enumerate(parent["children"]) if c is leaf)
+    s = parent["sizes"].pop(i)
+    parent["children"].pop(i)
+    j = i - 1 if i > 0 else 0
+    parent["sizes"][j] += s
+    if len(parent["children"]) == 1:
+        only = parent["children"][0]
+        parent.clear()
+        parent.update(only)
+
+
+# ---------------------------------------------------------------- hyprland
+def hypr_sock(cmd):
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()), "hypr",
+                        os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", ""), ".socket.sock")
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.2)
+        s.connect(path)
+        s.sendall(cmd.encode())
+        out = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+        s.close()
+        return out.decode(errors="replace")
+    except Exception:
+        return ""
+
+
+def focused_monitor():
+    try:
+        mons = json.loads(hypr_sock("j/monitors"))
+        m = next((m for m in mons if m.get("focused")), mons[0])
+        sc = m.get("scale", 1) or 1
+        return {"name": m["name"], "x": m["x"], "y": m["y"], "w": m["width"] / sc, "h": m["height"] / sc,
+                "reserved": m.get("reserved", [0, 0, 0, 0])}
+    except Exception:
+        return {"name": "", "x": 0, "y": 0, "w": 1920, "h": 1080, "reserved": [0, 0, 0, 0]}
+
+
+def cursor_pos():
+    out = hypr_sock("cursorpos").strip()
+    try:
+        x, y = out.split(",")
+        return float(x), float(y)
+    except Exception:
+        return None
+
+
+def zone_px(mon, gap, frac):
+    """Same maths as zones.lua: usable area (minus bar), outer gap = gap, inner gap = gap."""
+    l, t, r, b = mon["reserved"]
+    ux, uy = l + gap / 2, t + gap / 2
+    uw, uh = mon["w"] - l - r - gap, mon["h"] - t - b - gap
+    fx, fy, fw, fh = frac
+    return (ux + fx * uw + gap / 2, uy + fy * uh + gap / 2, fw * uw - gap, fh * uh - gap)
+
+
+# ---------------------------------------------------------------- theme
+def theme():
+    c = {"bg": "#0c0a09", "fg": "#f2e3cf", "accent": "#e8a35a", "dim": "#93847a"}
+    try:
+        for line in open(THEME):
+            p = line.split()
+            if len(p) >= 2:
+                if p[0] == "background": c["bg"] = p[1]
+                elif p[0] == "foreground": c["fg"] = p[1]
+                elif p[0] == "color3": c["accent"] = p[1]
+                elif p[0] == "color8": c["dim"] = p[1]
+    except Exception:
+        pass
+    return {k: tuple(int(v[i:i + 2], 16) / 255 for i in (1, 3, 5)) for k, v in c.items()}
+
+
+# ---------------------------------------------------------------- drawing
+def rrect(cr, x, y, w, h, r):
+    r = max(0, min(r, w / 2, h / 2))
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+    cr.close_path()
+
+
+def text(cr, s, x, y, size, rgb, alpha=1.0, bold=False, center=True):
+    import cairo
+    cr.select_font_face("JetBrainsMono Nerd Font", cairo.FONT_SLANT_NORMAL,
+                        cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+    cr.set_font_size(size)
+    ext = cr.text_extents(s)
+    if center:
+        x -= ext.width / 2 + ext.x_bearing
+        y -= ext.height / 2 + ext.y_bearing
+    cr.set_source_rgba(*rgb, alpha)
+    cr.move_to(x, y)
+    cr.show_text(s)
+    return ext
+
+
+# ---------------------------------------------------------------- GTK app
+def gtk_window(keyboard):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import Gtk, GtkLayerShell
+    win = Gtk.Window()
+    win.set_app_paintable(True)
+    vis = win.get_screen().get_rgba_visual()
+    if vis:
+        win.set_visual(vis)
+    GtkLayerShell.init_for_window(win)
+    GtkLayerShell.set_namespace(win, "hypr-zones")
+    GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+    for e in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM, GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+        GtkLayerShell.set_anchor(win, e, True)
+    GtkLayerShell.set_exclusive_zone(win, -1)
+    GtkLayerShell.set_keyboard_mode(
+        win, GtkLayerShell.KeyboardMode.EXCLUSIVE if keyboard else GtkLayerShell.KeyboardMode.NONE)
+    return win, Gtk
+
+
+def run_daemon():
+    import cairo
+    from gi.repository import GLib
+    win, Gtk = gtk_window(keyboard=False)
+    state = {"visible": False, "layout": None, "mon": None, "hot": -1, "timer": None, "th": theme()}
+
+    def passthrough(*_):
+        w = win.get_window()
+        if w:
+            w.input_shape_combine_region(cairo.Region(), 0, 0)
+
+    win.connect("realize", passthrough)
+
+    def zones():
+        d, mon = state["layout"], state["mon"]
+        return [zone_px(mon, d["gap"], r) for _, r in leaves(d["root"], (0, 0, 1, 1), [])]
+
+    def on_draw(_w, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        if not state["visible"]:
+            return
+        th = state["th"]
+        cr.set_source_rgba(0, 0, 0, 0.28)
+        cr.paint()
+        for i, (x, y, w, h) in enumerate(zones()):
+            hot = i == state["hot"]
+            rrect(cr, x, y, w, h, 14)
+            cr.set_source_rgba(*th["accent"], 0.30 if hot else 0.07)
+            cr.fill_preserve()
+            cr.set_source_rgba(*th["accent"], 0.95 if hot else 0.45)
+            cr.set_line_width(3 if hot else 1.5)
+            cr.stroke()
+            text(cr, str(i + 1), x + w / 2, y + h / 2, 64 if hot else 40, th["fg"] if hot else th["accent"],
+                 0.9 if hot else 0.35, bold=True)
+
+    def tick():
+        if not state["visible"]:
+            state["timer"] = None
+            return False
+        p = cursor_pos()
+        if p:
+            mon = state["mon"]
+            lx, ly = p[0] - mon["x"], p[1] - mon["y"]
+            hot = -1
+            for i, (x, y, w, h) in enumerate(zones()):
+                if x - 6 <= lx <= x + w + 6 and y - 6 <= ly <= y + h + 6:
+                    hot = i
+                    break
+            if hot != state["hot"]:
+                state["hot"] = hot
+                win.queue_draw()
+        return True
+
+    def show():
+        state.update(layout=load_layout(), mon=focused_monitor(), hot=-1, visible=True, th=theme())
+        win.show_all()
+        passthrough()
+        win.queue_draw()
+        if state["timer"] is None:
+            state["timer"] = GLib.timeout_add(16, tick)
+
+    def hide():
+        state["visible"] = False
+        win.hide()
+
+    def watch():
+        want = os.path.exists(FLAG)
+        if want and not state["visible"]:
+            show()
+        elif not want and state["visible"]:
+            hide()
+        return True
+
+    win.connect("draw", on_draw)
+    GLib.timeout_add(20, watch)
+    Gtk.main()
+
+
+def run_editor():
+    import cairo
+    win, Gtk = gtk_window(keyboard=True)
+    from gi.repository import Gdk
+    data = load_layout()
+    mon = focused_monitor()
+    th = theme()
+    ui = {"hover": None, "drag": None, "buttons": [], "dividers": [], "toolbar": []}
+
+    def layout_px():
+        return [(n, zone_px(mon, data["gap"], r)) for n, r in leaves(data["root"], (0, 0, 1, 1), [])]
+
+    def collect_dividers(node, rect, out):
+        if is_leaf(node):
+            return
+        x, y, w, h = rect
+        off = 0.0
+        for i, (child, s) in enumerate(zip(node["children"], node["sizes"])):
+            sub = (x + off * w, y, s * w, h) if node["dir"] == "h" else (x, y + off * h, w, s * h)
+            collect_dividers(child, sub, out)
+            off += s
+            if i < len(node["children"]) - 1:
+                out.append((node, i, (x, y, w, h), off))
+
+    def divider_px(node, i, frac_rect, off):
+        """Divider handle in pixels (x, y, w, h) plus its orientation."""
+        l, t, r, b = mon["reserved"]
+        g = data["gap"]
+        ux, uy = l + g / 2, t + g / 2
+        uw, uh = mon["w"] - l - r - g, mon["h"] - t - b - g
+        fx, fy, fw, fh = frac_rect
+        if node["dir"] == "h":
+            cx = ux + (fx + off * fw) * uw
+            return (cx - 7, uy + fy * uh + g / 2, 14, fh * uh - g), "h"
+        cy = uy + (fy + off * fh) * uh
+        return (ux + fx * uw + g / 2, cy - 7, fw * uw - g, 14), "v"
+
+    def on_draw(_w, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(*th["bg"], 0.88)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        ui["buttons"] = []
+        tiles = layout_px()
+        many = len(tiles) > 1
+        for idx, (node, (x, y, w, h)) in enumerate(tiles):
+            hover = ui["hover"] == ("tile", idx)
+            rrect(cr, x, y, w, h, 14)
+            cr.set_source_rgba(*th["accent"], 0.13 if hover else 0.06)
+            cr.fill_preserve()
+            cr.set_source_rgba(*th["accent"], 0.9 if hover else 0.5)
+            cr.set_line_width(2)
+            cr.stroke()
+            cx, cy = x + w / 2, y + h / 2
+            pct = f"{round(w)} x {round(h)}"
+            text(cr, pct, cx, cy - 46, 14, th["dim"], 0.9)
+            btns = [("split_h", "│", "split side by side"), ("split_v", "─", "split top / bottom")]
+            if many:
+                btns.append(("remove", "✕", "remove"))
+            bw, sp = 44, 14
+            total = len(btns) * bw + (len(btns) - 1) * sp
+            bx = cx - total / 2
+            for key, glyph, _tip in btns:
+                bh = ui["hover"] == ("btn", idx, key)
+                rrect(cr, bx, cy - bw / 2, bw, bw, 12)
+                cr.set_source_rgba(*th["accent"], 0.95 if bh else 0.18)
+                cr.fill()
+                text(cr, glyph, bx + bw / 2, cy, 20, th["bg"] if bh else th["fg"], 1, bold=True)
+                ui["buttons"].append(((bx, cy - bw / 2, bw, bw), idx, key, node))
+                bx += bw + sp
+        # dividers
+        ui["dividers"] = []
+        divs = []
+        collect_dividers(data["root"], (0, 0, 1, 1), divs)
+        for node, i, fr, off in divs:
+            (x, y, w, h), orient = divider_px(node, i, fr, off)
+            active = ui["drag"] is not None and ui["drag"][0] is node and ui["drag"][1] == i
+            hover = ui["hover"] == ("div", id(node), i)
+            if orient == "h":
+                rrect(cr, x + 4, y + h / 2 - 28, 6, 56, 3)
+            else:
+                rrect(cr, x + w / 2 - 28, y + 4, 56, 6, 3)
+            cr.set_source_rgba(*th["accent"], 1 if (active or hover) else 0.55)
+            cr.fill()
+            ui["dividers"].append(((x, y, w, h), node, i, fr, orient))
+        # toolbar
+        ui["toolbar"] = []
+        items = [(name, ("preset", k)) for k, (name, _) in enumerate(PRESETS)]
+        items += [("−", ("gap", -2)), (f"gap {int(data['gap'])}", ("noop", 0)), ("+", ("gap", 2)),
+                  ("Cancel", ("cancel", 0)), ("Save", ("save", 0))]
+        import cairo as _c
+        cr.select_font_face("JetBrainsMono Nerd Font", _c.FONT_SLANT_NORMAL, _c.FONT_WEIGHT_BOLD)
+        cr.set_font_size(14)
+        widths = [cr.text_extents(lbl).x_advance + 28 for lbl, _ in items]
+        total = sum(widths) + 8 * (len(items) - 1) + 24
+        tx = mon["w"] / 2 - total / 2
+        ty = 18
+        rrect(cr, tx, ty, total, 48, 16)
+        cr.set_source_rgba(*th["bg"], 0.96)
+        cr.fill_preserve()
+        cr.set_source_rgba(*th["accent"], 0.6)
+        cr.set_line_width(1.5)
+        cr.stroke()
+        bx = tx + 12
+        for (lbl, act), w in zip(items, widths):
+            hv = ui["hover"] == ("tool", act)
+            primary = act[0] == "save"
+            if act[0] != "noop":
+                rrect(cr, bx, ty + 8, w, 32, 10)
+                cr.set_source_rgba(*th["accent"], 0.95 if (hv or primary) else 0.14)
+                cr.fill()
+            fg = th["bg"] if (hv or primary) and act[0] != "noop" else th["fg"]
+            text(cr, lbl, bx + w / 2, ty + 24, 14, fg, 1, bold=True)
+            ui["toolbar"].append(((bx, ty + 8, w, 32), act))
+            bx += w + 8
+        text(cr, "drag the handles to resize  ·  Enter save  ·  Esc cancel  ·  "
+                 "use: Super+A edits  ·  Super+drag a window and hold Shift, drop it on a zone",
+             mon["w"] / 2, mon["h"] - 22, 13, th["dim"], 0.95)
+
+    def hit(x, y):
+        for (bx, by, bw, bh), act in ui["toolbar"]:
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                return ("tool", act)
+        for (bx, by, bw, bh), idx, key, node in ui["buttons"]:
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                return ("btn", idx, key)
+        for (dx, dy, dw, dh), node, i, fr, orient in ui["dividers"]:
+            if dx - 4 <= x <= dx + dw + 4 and dy - 4 <= y <= dy + dh + 4:
+                return ("div", id(node), i)
+        for idx, (_n, (tx, ty, tw, th_)) in enumerate(layout_px()):
+            if tx <= x <= tx + tw and ty <= y <= ty + th_:
+                return ("tile", idx)
+        return None
+
+    def save_and_quit():
+        save_layout(data)
+        subprocess.Popen(["notify-send", "-a", "hypr-zones", "Zones saved",
+                          f"{len(leaves(data['root'], (0, 0, 1, 1), []))} zones · Super+drag + Shift to snap"])
+        Gtk.main_quit()
+
+    def on_press(_w, ev):
+        h = hit(ev.x, ev.y)
+        if h is None:
+            return True
+        if h[0] == "tool":
+            kind, val = h[1]
+            if kind == "preset":
+                data["root"] = copy.deepcopy(PRESETS[val][1])
+            elif kind == "gap":
+                data["gap"] = max(0, min(48, data["gap"] + val))
+            elif kind == "cancel":
+                Gtk.main_quit()
+            elif kind == "save":
+                save_and_quit()
+                return True
+        elif h[0] == "btn":
+            _, idx, key = h
+            node = layout_px()[idx][0]
+            if key == "split_h":
+                split(data["root"], node, "h")
+            elif key == "split_v":
+                split(data["root"], node, "v")
+            elif key == "remove":
+                remove(data["root"], node)
+        elif h[0] == "div":
+            for _r, node, i, fr, orient in ui["dividers"]:
+                if id(node) == h[1] and i == h[2]:
+                    ui["drag"] = (node, i, fr, orient)
+        win.queue_draw()
+        return True
+
+    def on_motion(_w, ev):
+        if ui["drag"]:
+            node, i, fr, orient = ui["drag"]
+            l, t, r, b = mon["reserved"]
+            g = data["gap"]
+            ux, uy = l + g / 2, t + g / 2
+            uw, uh = mon["w"] - l - r - g, mon["h"] - t - b - g
+            fx, fy, fw, fh = fr
+            pos = ((ev.x - ux) / uw - fx) / fw if orient == "h" else ((ev.y - uy) / uh - fy) / fh
+            before = sum(node["sizes"][:i])
+            pair = node["sizes"][i] + node["sizes"][i + 1]
+            mn = 0.05
+            a = min(max(pos - before, mn), pair - mn)
+            node["sizes"][i], node["sizes"][i + 1] = a, pair - a
+        else:
+            ui["hover"] = hit(ev.x, ev.y)
+        win.queue_draw()
+        return True
+
+    def on_release(_w, _ev):
+        ui["drag"] = None
+        win.queue_draw()
+        return True
+
+    def on_key(_w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+        elif ev.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            save_and_quit()
+        return True
+
+    win.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK |
+                   Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.KEY_PRESS_MASK)
+    win.connect("draw", on_draw)
+    win.connect("button-press-event", on_press)
+    win.connect("button-release-event", on_release)
+    win.connect("motion-notify-event", on_motion)
+    win.connect("key-press-event", on_key)
+    win.show_all()
+    Gtk.main()
+
+
+def take_lock():
+    import fcntl
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return fd
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "edit"
+    if cmd == "daemon":
+        lock = take_lock()
+        if lock is None:  # already running: stay a singleton
+            return
+        if os.path.exists(FLAG):
+            os.remove(FLAG)
+        if not os.path.exists(FLAT):
+            save_layout(load_layout())
+        run_daemon()
+    elif cmd == "edit":
+        run_editor()
+    elif cmd == "show":
+        open(FLAG, "w").close()
+    elif cmd == "hide":
+        if os.path.exists(FLAG):
+            os.remove(FLAG)
+    elif cmd == "init":
+        if not os.path.exists(FLAT):
+            save_layout(load_layout())
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()
